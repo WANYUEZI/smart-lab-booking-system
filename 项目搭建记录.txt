@@ -739,6 +739,12 @@ Booking system/
             - 新增 .github/workflows/ci.yml：后端 compileall + 前端 npm ci/build；
             - 项目搭建记录中的真实数据库密码替换为占位符。
             已实测：backend health 正常，管理员登录不受影响；CI 配置待推送到 GitHub 后验证。
+2026-11-24  代码托管到 Gitee：
+            仓库 https://gitee.com/wanyeuzi/smart-lab-booking-system （公开仓库）；
+            默认分支 main，首个提交 fdfd4cc；
+            本地 remote origin 使用 SSH：git@gitee.com:wanyeuzi/smart-lab-booking-system.git；
+            Windows 下 Git 自带 ssh 的 known_hosts 与系统 OpenSSH 不一致，仓库级 core.sshCommand
+            指向 C:/Windows/System32/OpenSSH/ssh.exe 后推送成功。
 
 
 
