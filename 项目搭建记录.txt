@@ -1,0 +1,745 @@
+========================================
+智能实验室预约系统 — 项目说明（当前版本）
+========================================
+
+项目路径：D:\Python_project\Booking system
+技术栈：Vue3 + Element Plus + Vite（前端） | FastAPI + SQLAlchemy + MySQL（后端）
+AI 部分：LangGraph（Agent 编排） + Chroma + ONNX bge 中文向量模型（RAG） + Agnes 大模型（OpenAI 兼容接口）
+
+说明：这份文档描述的是"现在代码是什么样"，不是搭建流水账。
+      凡是已经废弃的写法（例如早期手写的 Tool Calling 循环、torch 版向量模型）都已删除，
+      只保留仍在使用的实现和必须记住的坑。
+
+
+========================================
+一、运行方式与环境
+========================================
+1. 依赖服务
+   - MySQL：端口 3306，库名 lab_booking，账号密码从 backend/.env 读取（仓库不提交真实密码）
+     启动需要在 WAMP 托盘里手动开启（普通 PowerShell 调 Start-Service 会因权限失败）
+   - 模型文件：backend/models/bge-small-zh-v1.5-onnx/（model.onnx 94.8MB + tokenizer.json 439KB）
+     代码不会自动下载，换电脑要手动拷过去
+
+2. 后端
+   cd "D:\Python_project\Booking system\backend"
+   .\.venv\Scripts\python.exe -m uvicorn app.main:app --port 8000
+   - 不要加 --reload：实测会卡在 "Started reloader process" 且端口不监听，改完代码直接重启
+   - 启动到能应答约 15~20 秒（chromadb + 向量模型预热），健康检查：GET http://127.0.0.1:8000/api/health
+
+3. 前端
+   cd "D:\Python_project\Booking system\frontend"
+   npm run dev -- --host 127.0.0.1
+   访问 http://127.0.0.1:5173 ，/api 与 /uploads 由 vite 代理转发到 8000
+
+4. 测试账号
+   aaa / 123        学生（张三，id=1）
+   admin / 123      管理员（id=2）
+
+5. 环境变量 backend/.env
+   DATABASE_URL=mysql+pymysql://root:your-password@127.0.0.1:3306/lab_booking
+   JWT_SECRET_KEY=... / JWT_EXPIRE_HOURS=24 / JWT_ALGORITHM=HS256
+   LLM_API_KEY=sk-... / LLM_MODEL=agnes-3.0-flash / LLM_BASE_URL=https://api.agnes-ai.cn/v1
+
+6. 依赖（backend/requirements.txt）
+   fastapi / uvicorn / sqlalchemy / pymysql / pydantic-settings / bcrypt / PyJWT / python-multipart
+   openai==3.14.1 / chromadb==1.5.9
+   langgraph==1.2.20 / langchain-openai==1.7.4 / langchain-core==1.7.7
+   openpyxl==3.1.5（课表导入读取 .xlsx / .xlsm）
+   ⚠ langchain-openai 必须 1.6+，装旧的 0.2.x 会把 openai 降到 1.x，和 openai==3.14.1 冲突
+
+
+========================================
+二、后端结构与约定
+========================================
+分层：api（收请求、返回）→ services（业务逻辑）→ models/schemas（表与校验）
+入口 app/main.py：注册路由、CORS、异常处理器、静态目录、启动预热、日志初始化
+
+1. database.py
+   - engine = create_engine(settings.DATABASE_URL)
+   - SessionLocal = sessionmaker(bind=engine, autoflush=False)   # SQLAlchemy 2.0 用 bind=
+   - get_db()：接口依赖，请求结束自动关闭
+   - Base：所有模型的基类，自带 id / create_time / update_time
+
+2. 统一响应与异常（common/）
+   - Response.success(data=..., message="请求成功") → {code:200, message, data}
+   - BusinessException(message, code=400)：业务错误，全局处理器转成统一格式，不暴露堆栈
+   - 另有 HTTPException / RequestValidationError / 全局兜底三个处理器，注册顺序：全局兜底必须最后
+
+3. 鉴权（dependencies/auth.py）
+   - oauth2_scheme(tokenUrl="/api/auth/login")：从 Authorization: Bearer xxx 取 token
+   - get_current_user：解析 token → 查用户 → 校验状态，失败统一 401 "登录已失效，请重新登录"
+   - get_current_admin：在 get_current_user 之上判断 role，非 admin 抛 403 "无权限访问"
+   - 密码 bcrypt 加密（utils/password.py），JWT 生成/解析在 utils/jwt.py
+   - ⚠ users.password 列必须 String(255)：bcrypt 哈希 60 字符，用 String(50) 会被截断，验证永远失败
+
+4. 日志（common/log_config.py）
+   - setup_logging()：RotatingFileHandler 写 backend/logs/app.log（5MB × 3 备份），同时输出控制台
+   - httpx / httpx2 / chromadb / openai._base_client 降到 WARNING，避免刷屏
+   - 排障第一入口就是 logs/app.log（AI 调用失败有完整 traceback）
+   - main.py 顶部第一件事调用 setup_logging()
+
+5. 启动预热（main.py lifespan）
+   - kb_service.warmup()：启动时加载向量模型 + 跑一次检索，把 5~10 秒开销挪到启动阶段
+   - 预热失败只记日志，不影响服务启动
+
+6. 文件上传
+   - config.py：MAX_FILE_SIZE=100MB、UPLOAD_DIR=根目录/uploads、ALLOWED_EXTENSIONS 白名单
+   - POST /api/files/upload：校验后缀/大小，时间戳+uuid 命名，流式落盘，返回 url
+   - main.py 挂载 /uploads 静态目录，上传后可直接访问
+
+
+========================================
+三、数据模型
+========================================
+User（users）
+  username / password(bcrypt) / name / role(student|teacher|admin) / email / phone / avatar / status(0禁用 1正常)
+  teacher 与 student 权限一致（可预约、只看自己的预约），只是身份标识不同，不显示管理员菜单
+Lab（labs）
+  name / location / capacity / open_time / close_time（"HH:MM" 字符串）/ description / img / status(0关闭 1开放)
+Equipment（equipments）
+  lab_id(外键) / name / description / img / spec / quantity / status(0维修 1正常)
+Reservation（reservations）
+  user_id / lab_id / equipment_id(可空，空=约整间) / date("YYYY-MM-DD") / start_time / end_time /
+  people_count(预约使用人数，默认 1，不能超过 Lab.capacity) / remark / access_password(门禁密码，可空)
+  access_password 由管理员审核通过时填写，学生在"我的预约"和月历的"我的已通过预约"里看到
+  状态：0待审核 1已通过 2已拒绝 3已取消 4已过期
+OperationLog（operation_log）
+  user_id / username(账号即工号) / user_name / action(动作标识) / success(bool) / ip / detail(JSON 字符串)
+  只记操作结果，不存密码等敏感字段；日志用独立 Session 写入，不掺业务事务
+  动作命名：auth_login / auth_register / user_profile_update / user_password_change /
+           user_create / user_update / user_delete / lab_create / lab_update / lab_delete /
+           equipment_create / equipment_update / equipment_delete /
+           booking_create / booking_cancel / booking_audit / file_upload / ai_chat /
+           holiday_create / holiday_update / holiday_delete /
+           course_import / course_create / course_delete / course_clear_lab / course_clear_all /
+           course_period_update / user_import / setting_registration_update
+Holiday（holidays）
+  name / start_date("YYYY-MM-DD") / end_date("YYYY-MM-DD")
+  语义：区间内（含起止日）所有实验室不可预约；可多段，一段一条记录
+CourseSchedule（course_schedules，课表占用）
+  lab_id(外键) / weekday(1-7，周一=1) / period(1-6，大节) / start_date / end_date("YYYY-MM-DD") /
+  course_name / teacher(可空) / source(import|manual)
+  语义：生效日期区间内，每个"星期 + 节次"在对应实验室就是课表占用，不可预约
+  唯一性：同一 lab_id + weekday + period + start_date + end_date 视为同一条，重复导入/录入会覆盖课程名与教师
+  节次时间已改为可配置：默认值写在 course_service.DEFAULT_PERIOD_TIMES，
+  首次读 GET /api/course/periods 时自动写入 period_times 表，之后一律以数据库为准
+  （管理员在「课表导入 → 节次时间设置」里改，改完预约拦截与 AI 查询立即按新时间算）
+  ⚠ 前端 Course.vue 里的 DEFAULT_PERIOD_TIMES 只是首屏兜底，实际展示时间来自接口
+PeriodTime（period_times，节次时间配置）
+  period(1-6，唯一) / start_time / end_time（"HH:MM"）
+  语义：第 N 节对应的上下课时间；预约撞课表、AI 判断有课、课表时间显示都以它为准
+  校验：6 个节次必须齐全，开始 < 结束，前后节次不能重叠
+SystemSetting（system_settings，系统开关）
+  key(唯一) / value
+  registration_enabled = "1"/"0"：是否开放自助注册；首次读取自动写入 "1"
+  管理员关闭后，登录页隐藏注册入口、注册页显示"已关闭"，后端 /api/auth/register 直接拒绝
+
+AI 会话相关（models/ai.py，create_all 自动建表）
+  AiConversation（ai_conversations）
+    user_id / title（首问前 30 字）/ created_at / updated_at
+  AiMessage（ai_messages）
+    conversation_id / role(user|assistant) / content / meta(JSON：sources、steps、actions) / created_at
+  AiPendingAction（ai_pending_actions）
+    user_id / conversation_id / action_type(create_reservation) / payload(JSON 参数) /
+    summary / status(pending|confirmed|cancelled|expired|failed) / result / created_at / expires_at
+    语义：AI 的 create_reservation 只生成待确认单，15 分钟内用户点确认才真正写 reservations
+  AiFeedback（ai_feedback）
+    user_id / conversation_id / message_id / rating(1 有用 / -1 没用) / comment
+
+过期自动处理 reservation_service._auto_finish_expired(db)
+  每次查列表/查占用前调用：日期早于今天、或今天且 end_time 早于当前时间
+  状态0 → 3（已取消）；状态1 → 4（已过期）
+  ⚠ 改了状态流转规则，旧数据不会自动重扫，需要回填或造新数据验证
+
+
+========================================
+四、接口清单（全部挂 /api 前缀）
+========================================
+auth
+  POST /api/auth/login            登录，返回 {token, user}
+  POST /api/auth/register         注册（用户名唯一校验，bcrypt 存密码）
+                                  body：username/password/name/student_no/role/department/phone/email
+                                  phone 必填且校验 11 位手机号（1[3-9]\d{9}），落库到 User.phone，
+                                  预约审核列表直接取这个号码；email 选填，落库到 User.email
+
+user
+  GET    /api/user/info           当前用户信息
+  PUT    /api/user/update         改个人信息（只更新非空字段）
+  PUT    /api/user/password       改密码（校验旧密码、新密码不能重复）
+  GET    /api/user/list           用户分页（管理员，支持 keyword 模糊）
+  POST   /api/user/import         批量导入账号（管理员，multipart：file + default_password）
+                                 支持 .csv/.xlsx/.xlsm；表头关键字匹配 工号/姓名/联系方式/初始密码/角色；
+                                 工号为空/重复/库中已存在则跳过，逐行错误最多返回 50 条
+                                 角色映射：管理员/admin/超级管理员→admin；老师/教师/teacher→teacher；
+                                 本科生/研究生/student/空→student；无法识别会报错并跳过该行
+  GET    /api/user/export         导出账号 CSV（管理员，带 BOM，不含密码，可直接改完再导入）
+  POST   /api/user                新增用户（管理员）
+  PUT    /api/user/{id}           修改用户（管理员）
+  DELETE /api/user/{id}           删除用户（管理员）
+
+files
+  POST /api/files/upload          上传（图片/文档/压缩包白名单）
+
+lab
+  GET    /api/lab/student/list    学生端实验室卡片列表（分页 + 名称查询）
+  GET    /api/lab/student/{id}    学生端实验室详情（lab + 设备列表）
+  GET    /api/lab/list            管理端实验室分页
+  POST   /api/lab                 新增实验室（管理员）
+  PUT    /api/lab/{id}            修改实验室（管理员）
+  DELETE /api/lab/{id}            删除实验室（管理员）
+
+equipment
+  GET    /api/equipment/list      设备分页（支持名称模糊 + 按实验室筛选）
+  POST   /api/equipment           新增设备（管理员，校验实验室存在 + 设备名唯一）
+  PUT    /api/equipment/{id}      修改设备（管理员）
+  DELETE /api/equipment/{id}      删除设备（管理员）
+
+reservation
+  POST /api/reservation                    提交预约（登录用户，可带 people_count，默认 1，
+                                           校验 1~Lab.capacity）
+  GET  /api/reservation/list               分页；mine=true 强制只看自己，否则学生看自己、管理员看全部；支持 status
+  PUT  /api/reservation/{id}/cancel        取消（本人，仅状态 0/1 可取消）
+  PUT  /api/reservation/{id}/audit         审核（管理员，仅状态 0，目标 1/2）
+                                           body：{"status":1通过/2拒绝,"access_password":"选填门禁密码"}
+                                           通过时写入门禁密码（≤50 字符），留空不下发；返回不含密码
+                                           列表响应含 user_phone（取注册手机号）与 access_password
+
+ai
+  POST /api/ai/chat            对话，body {"messages":[...], "conversation_id": null}，
+                               返回 {content, conversation_id, message_id, sources}（保留做对照）
+  POST /api/ai/chat/stream     对话（SSE 流式），同样 body，逐条下发
+  GET  /api/ai/conversations   当前用户历史会话列表
+  GET  /api/ai/conversations/{id} 会话消息（含 meta：sources/steps/actions）
+  POST /api/ai/feedback        回答反馈 {conversation_id, message_id, rating(1/-1), comment}
+  POST /api/ai/actions/{id}/confirm 用户点确认卡片后真正写预约
+  POST /api/ai/actions/{id}/cancel  取消待确认预约
+                               data: {"event":"status|tool_start|tool_end|token|done|error","content":"..."}
+
+operation-log
+  GET /api/operation-log/stats 日志概览（仅管理员）：今日操作/今日失败/近7天操作/近7天失败/近7天活跃账号
+  GET /api/operation-log/list  操作日志分页（仅管理员）
+     参数：page / page_size / action(模糊) / user_keyword(账号或姓名模糊) /
+           success(true|false，不传=全部) / start_date / end_date(YYYY-MM-DD)
+     返回每行：id、时间、执行者账号+姓名、action、success、ip、detail(JSON 字符串)
+
+holiday（假期设置）
+  GET    /api/holiday/list     假期分页（登录即可读；学生预约对话框用它禁选假期）
+  POST   /api/holiday          新增假期（管理员，name/start_date/end_date）
+  PUT    /api/holiday/{id}     修改假期（管理员，字段可选，校验结束>=开始）
+  DELETE /api/holiday/{id}     删除假期（管理员，删除后该区间恢复可预约）
+
+course（课表导入，全部仅管理员）
+  GET    /api/course/periods      读节次时间（6 条：period/start_time/end_time；表空时自动写默认值）
+  PUT    /api/course/periods      保存节次时间，body {"items":[{period,start_time,end_time}×6]}
+                                  校验齐全、HH:MM、开始<结束、前后节次不重叠；记 course_period_update 日志
+  GET    /api/course/list         课表分页：page / page_size(默认25) / lab_id / weekday / period /
+                                  keyword(课程模糊) / teacher(教师模糊)；返回 lab_name、time_range
+  POST   /api/course/import       导入 .csv / .xlsx / .xlsm（multipart file）
+                                  表头按关键字匹配（实验室/课室、星期几、节次、开始日期、结束日期、
+                                  课程名称、任课老师可选）；CSV 依次尝试 utf-8-sig / gbk / utf-8 解码
+                                  返回 {imported, updated, skipped, errors[]}，逐行失败不影响其他行
+  POST   /api/course              手动录入：lab_ids[] / weekday / periods[] / start_date / end_date /
+                                  course_name / teacher(可空)；按"每个实验室 × 每个节次"拆记录
+                                  （前端多选课室与节次，可一次铺满一周）
+  GET    /api/course/export       导出 CSV（带 UTF-8 BOM，列与导入模板一致，可直接再导入）
+  DELETE /api/course/all          清空全部课表占用
+  DELETE /api/course/lab/{lab_id} 清空某个实验室的课表占用
+  DELETE /api/course/{id}         删除单条课表
+  ⚠ 路由顺序：/all、/lab/{lab_id} 必须写在 /{course_id} 之前，否则会被当成 id
+
+health
+  GET  /api/health             {"status":"ok"}
+
+calendar（预约月历）
+  GET /api/calendar/month     某实验室某月的日历数据（登录即可）
+     参数：lab_id / year / month
+     返回：lab（含 capacity/open_time/close_time）、periods（1-6 节时间）、days[]
+     每个 day：date / weekday / holiday_name / courses[{period,course_name,teacher,start_time,end_time}] /
+               reservations[{id,user_name,equipment_id,equipment_name,start_time,end_time,
+                             people_count,status,remark}] /
+               approved_count / pending_count / approved_people
+     计算口径：课表按"生效区间 + 星期 + 节次"逐日展开；预约只取 status 0/1；月历按大节聚合
+
+settings（系统开关）
+  GET /api/settings/public      公开开关（无需登录），返回 registration_enabled
+  PUT /api/settings/registration 开关自助注册（管理员），body {"enabled": true/false}
+                               关闭后 /api/auth/register 返回 400 "系统已关闭自助注册，请联系管理员开通账号"
+
+预约校验规则（services/reservation_service.create_reservation）
+  实验室存在 → 设备存在且属于该实验室 → 结束时间晚于开始时间 → 日期不早于今天、
+  （今天时）结束时间晚于当前时刻 → 是否落在假期区间（是则拒绝，报假期名与区间）→
+  该时段是否撞课表（命中则拒绝，报课程名 + 周几 + 第几节 + 时间段）→
+  落在实验室开放时间内 → 时段冲突检查 →
+  冲突判定：同实验室同日期、status in (0,1)、start < 新 end 且 end > 新 start；
+  预约整间时只比 equipment_id is null；
+  预约设备时比"同一台设备 或 整间实验室"（整间被占时设备也不能约，2026-11-23 修正）
+  人数：people_count 默认 1，校验 1 ~ Lab.capacity
+
+
+========================================
+五、前端
+========================================
+页面（src/views/）
+  Login / Register            登录注册（左右分栏卡片，回车登录，密码一致性校验）；
+                              注册项：用户名、真实姓名、密码、确认密码、学号/工号、身份、院系、
+                              手机号（必填，11 位，用于预约联系）、邮箱（选填）；
+                              Login 打开时读 /api/settings/public，关闭注册则隐藏"立即注册"，
+                              Register 关闭时整页显示"自助注册已关闭"与返回登录按钮
+  Home                        系统首页（欢迎横幅 + 数据概览 + 近期待办/待审核 + 开放实验室 + 快捷入口）
+  StudentLabs                 学生端实验室列表（卡片 + 查询 + 分页）
+  StudentLabDetail            实验室详情（信息条 + 设备表 + 预约入口）
+  MyReservation               我的预约（实验室/设备/日期/时段/备注/状态/门禁密码 + 取消）
+  ReservationAdmin            预约审核（管理员）：
+                              首列「预约人」上名下电话（user_phone，来自注册手机号，没填显示"未填写电话"）
+                              列：实验室/类型/设备/日期/时段/人数/备注/门禁密码/状态/操作
+                              通过 → 弹出密码输入框（ElMessageBox.prompt），可填门禁密码，留空则不下发；
+                              拒绝 → 二次确认；操作日志记 booking_audit（含 access_password_set 布尔）
+  Lab / Device                管理端实验室 / 设备管理（CRUD + 分页 + 搜索）
+  User                        用户管理（管理员：自助注册开关卡 + 批量导入/导出账号 + 表格 CRUD）
+  Profile / ChangePassword    个人中心 / 修改密码
+  OperationLog                操作日志（管理员：概览统计 + 中文动作标签 + 自然语言详情 + 详情 JSON 弹窗）
+  Holiday                     假期设置（管理员：假期列表 + 新增/编辑/删除，区间禁约）
+  Course                      课表导入（管理员：导出/导入/录入/清空，筛选栏 + 表格 + 两个弹窗）
+  Calendar                    预约月历（所有用户：课室切换 + 月历 + 点日期按大节预约 + 我的已通过预约）
+  AiChat                      AI 智能助手：左侧历史会话、快捷问题、流式工具轨迹、知识库来源、
+                              待确认预约卡片（点确认才提交）、复制/重新生成/有用没用反馈
+组件 components/ReserveDialog.vue：预约对话框（日期不可选过去与假期区间、时间限制在开放区间、开始<结束；
+  打开时拉 /holiday/list，disabledDate 屏蔽假期日期，提交前再校验一次）
+
+视觉规范（assets/css/global.css）
+  品牌色靛蓝 #4a6cf7，辅助青 #22b8cf，页面底色 #f3f6fc；
+  用 CSS 变量覆盖 Element Plus：主色及 light-3/5/7/8/9、圆角 9px、字体、文字三级颜色
+  统一：卡片 14px 圆角 + 浅边框 + 柔和阴影 + hover 微浮；表头浅蓝底、行 hover 淡蓝；
+  按钮圆角与主色阴影；输入框/选择器 9px 圆角、聚焦主色描边；弹窗 16px 圆角；
+  分页圆角按钮与主色选中态；滚动条细样式；统一 .search-bar 浅色操作条与 .card-header 标题
+布局（layout/Layout.vue）
+  顶栏 64px 靛蓝渐变 + 白色标题与英文副标题 + 印章式 logo 方块；
+  右上角用户胶囊：首字头像 + 姓名 + 角色（管理员/教师/学生）
+  侧边栏白底，菜单项 10px 圆角，选中项主色渐变 + 阴影 + 白字
+  右下角悬浮“问助手”按钮（AI 页隐藏），点击跳 AI 智能助手
+  内容区浅蓝径向渐变背景，padding 22/24
+登录/注册：靛蓝渐变背景 + 光斑，18px 圆角白卡 + 大阴影，品牌区加深并带青色光晕
+
+Home.vue（首页）
+  顶部欢迎横幅：首字头像 + 按时段问候（早上好/上午好/…）+ 角色标签 + 今天日期，
+  右侧「浏览实验室」「打开 AI 助手」
+  数据概览 4 张卡（可点击跳转），按角色取不同数据：
+    学生：开放实验室数 / 我的预约总数 / 待审核数 / 已通过数
+          （分别来自 lab/student/list 与 reservation/list?mine=true[&status=0|1] 的 total）
+    管理员：待审核预约 / 实验室总数 / 预约总数 / 注册用户
+  左栏：学生看「近期待办」（status 0/1 且日期 >= 今天，按日期时段排序取 3 条）；
+       管理员看「待审核预约」（status=0 取 3 条，带申请人）
+  右栏：「正在开放的实验室」（status==1 取前 5 个，点击进详情）
+  底部：快捷入口学生 4 格（含预约月历）；管理员 10 格（追加 预约审核/实验室管理/用户管理/操作日志/假期设置/课表导入）
+  无数据一律 el-empty 占位；窄屏 1200px 以下变两列/单列
+
+路由（router/index.js）
+  /login /register 独立；/manager 是 Layout 父路由
+  /manager/home  lab（管理端）  labs（学生列表）  calendar（月历）  lab/:id（详情）  device  user
+  /manager/my-reservation  audit  operation-log  holiday  course  ai  profile  password
+  router.beforeEach：除登录注册外没有 token 一律跳 /login
+
+菜单（layout/Layout.vue）
+  所有登录用户：系统首页、AI 智能助手、实验室列表、预约月历、我的预约
+  仅管理员：实验室管理、设备列表管理、用户管理、预约审核、操作日志、假期设置、课表导入（v-if="isAdmin"）
+  顶栏下拉：个人信息 / 修改密码 / 退出登录
+
+请求封装（src/utils/request.js）
+  axios 实例，baseURL 读 VITE_API_BASE_URL=/api；vite proxy 把 /api、/uploads 转发到 8000
+  请求拦截：自动加 Authorization
+  响应拦截：401 清 token 跳登录；其他错误 ElMessage 提示
+  注意：baseURL 不要写成 http://127.0.0.1:8000/api（会跨域且和代理重复）
+
+AiChat.vue（流式版）
+  左灰右蓝气泡，white-space: pre-wrap（不支持 Markdown）
+  每次发送把完整 messages 数组发给后端（多轮补槽/确认全靠这个）
+  走 chatStreamApi（fetch + ReadableStream）：token 逐字追加到当前气泡，
+  气泡上方用小灰字显示 Agent 过程（"正在思考..."、工具调用 → ✓ 完成）
+  流结束（done）才收起 loading；首条内容都没收到就回滚这条提问
+
+Course.vue（课表导入，管理员）
+  顶部：标题 + 已导入条数/页码，右侧「导出课表 CSV」「导入课表」「课表录入」「节次时间设置」「清空全部课表占用」
+  筛选：课室（实验室下拉）/ 星期 / 节次 / 课程关键字 / 教师关键字 / 每页条数 + 筛选、重置
+  节次时间设置弹窗：1-6 节各一组开始/结束时间选择器，保存前校验不重叠，保存后刷新列表与时间显示
+  表格：实验室、星期、节次+时间段（el-tag）、开始日期、结束日期、课程、任课老师、来源（导入/录入）、删除
+  导入弹窗：列关键字说明 + 示例 CSV + el-upload（.csv/.xlsx/.xlsm，auto-upload=false）；
+           导入后原地显示 新增/更新/跳过 数字与逐行错误列表
+  录入弹窗：课室多选（复选框）、生效起止日期、星期单选、节次 1-6 多选、课程名称、任课教师
+  导出用 fetch + Authorization 取 blob（axios 拦截器不适用），后端文件名走 RFC 5987 filename*
+
+Calendar.vue（预约月历）
+  顶部提示"节次均指大节（第1-6大节），不是小节" + 图例（空闲绿/预约多蓝/课多橙）
+  课室横排按钮（取 lab/student/list），切换即重查；月份可上/下月与"今天"
+  月历自绘 7 列网格：周一起始，首尾补空；每格显示日号、课表（最多 2 门）、
+  预约占用换算成大节显示，如"预约 第1-2大节""预约 第1-2、4大节"，不显示人数和"N 单"；
+  时间对不上节次配置时退回显示具体时段；无课无预约显示空闲，放假显示放假
+  颜色：有课橙、有预约蓝、两者都有斜向拼接、放假红、过去日期变淡、今天高亮
+  点未来日期弹出预约框：
+    课室名 + 人数上限（Lab.capacity）
+    预约对象下拉：整间实验室（默认，不限设备）/ 该实验室 status==1 的设备（取 lab/student/{id}）
+    第 1-6 大节逐行显示状态：课多（课程名/老师，禁用）、预约多（已有预约时段/设备/人数，禁用）、空闲（可选）
+    人数输入（1~capacity）+ 必填事由
+    当日概况：课表标签 + 预约标签（带设备名）
+    提交时按"连续大节"分组调 createReservationApi，带上 equipment_id；
+    连续选中的大节（如 1-2、2-3-4）合并为一条预约，开始取第一节、结束取最后一节，
+    课间休息（如 09:40-10:00、11:40-14:00）也一并占用，不再拆成两条；
+    中间隔了未选/被占节次（如只选 1、3）才拆成两条
+  「预约多」判定：选整间时只看整间预约；选了设备时看"整间预约 + 同一台设备预约"
+  （与后端冲突规则一致），其它设备的预约不影响本设备
+  下方表格「我的已通过预约」：日期、课室、时段、人数、事由、门禁密码（有则显示）
+
+User.vue（用户管理顶部）
+  两张卡：
+    自助注册：显示当前 开放/关闭，按钮调 PUT /api/settings/registration，关闭前二次确认
+    批量导入导出账号：说明表头关键字与角色规则，按钮打开导入弹窗 / 导出 CSV
+  新增/编辑用户弹窗角色下拉：学生 student / 教师 teacher / 管理员 admin；
+  列表角色标签：管理员红、教师橙、学生蓝（roleText / roleTagType 统一映射）
+  导入弹窗：示例 CSV + el-upload（.csv/.xlsx/.xlsm）+ 默认初始密码 + 结果（成功/跳过/逐行错误）
+  导出：fetch + Authorization 取 blob，文件名 账号_YYYY-MM-DD.csv；不导出密码；角色导出为中文
+  Home 角色文案同步（管理员/教师/学生），OperationLog 角色描述用 roleLabel
+
+
+========================================
+六、AI 子系统（当前实现）
+========================================
+整体链路：
+  用户提问 → 校验/限流 → 找到或创建会话 → kb_service.search_with_sources 检索 data/kb
+           → 拼 System Prompt（RAG + 数据库真实实验室开放时间 + 日期锚点 + 预约流程）
+           → LangGraph 图（agent ⇄ tools）→ 模型最终回答
+           → 保存用户消息与助手回答（ai_messages）
+  两条出口：
+  非流式 /api/ai/chat        graph.invoke，返回 {content, conversation_id, message_id, sources}
+  流式   /api/ai/chat/stream graph.stream + SSE，把"过程事件 + 逐字 token"实时推给前端
+
+文件职责
+  services/ai_service.py          入口编排：限流、历史裁剪、会话绑定、拼 prompt、保存消息
+  services/ai_conversation_service.py 会话 CRUD、待确认预约、确认/取消、反馈落库
+  services/agent_service.py       LangGraph 图定义（agent 节点、should_continue、ToolNode、recursion_limit）
+                                  双通道：run_agent（invoke）/ stream_agent（stream + 事件翻译）
+  services/agent_tools.py         LangChain 工具集（@tool 包装，闭包绑定 user_id/user_name/conversation_id，
+                                  每个工具自开短 Session；结果列表最多 20 条）
+  services/ai_tools.py            业务查询实现 + find_labs/_resolve_lab + find_available_labs
+  services/kb_service.py          Chroma 向量库封装、启动预热、md 变化自动重建、返回来源名
+  services/bge_embedding.py       ONNX 版 bge-small-zh-v1.5 的 Chroma EmbeddingFunction
+
+1. 图结构（agent_service.py）
+   START → agent（ChatOpenAI.bind_tools 调模型）
+             ├─ 有 tool_calls → tools（ToolNode 执行）→ 回到 agent
+             └─ 没有         → END
+   - MAX_STEPS = 9，graph.invoke(config={"recursion_limit": MAX_STEPS})
+   - 超限抛 GraphRecursionError → 转成"查询次数过多，请把问题说得更具体一些"
+   - ChatOpenAI(model=settings.LLM_MODEL, api_key=..., base_url=settings.LLM_BASE_URL,
+                temperature=0, max_retries=2, timeout=60).bind_tools(tools)
+   - ToolNode(tools, handle_tool_errors=True)：工具报错变成 tool 消息回给模型，不会 500
+   - 图不缓存成全局单例：工具绑定当前用户与会话，每个请求 build_graph(...) 现建
+
+2. 工具清单（agent_tools.py → 实际查询在 ai_tools.py）
+   query_labs(keyword="")                         实验室列表（编号/名称/位置/容量/开放时间/状态，最多 20 条）
+   query_lab_devices(lab_name)                    设备清单（只返回 status==1）
+   query_lab_reservations(lab_name, date, start_time="", end_time="")
+                                                  某天占用；同时返回课表占用与「可约/有课/被占」结论
+   find_available_labs(date, start_time, end_time, people_count=1, equipment_name="")
+                                                  跨实验室查询：按容量、开放时间、假期、课表、已有预约过滤，
+                                                  一次返回当天该时段所有可约实验室（最多 10 间）
+   query_my_reservations()                        当前用户最近 10 条
+   create_reservation(lab_name, date, start_time, end_time, people_count=1,
+                      equipment_name="", remark="")
+                                                  只生成待确认单，不直接写库；用户点前端确认卡片后
+                                                  才走 reservation_service.create_reservation
+   工具约定：
+   - 返回 JSON 字符串（中文不转义），出错返回 {"错误": ...} 让模型自己解释
+   - 实验室名先精确再模糊；匹配到多个 → 返回候选列表让用户选，绝不取第一个
+   - 设备名匹配到多台 → 同样返回候选
+   - 时间统一 _norm_time() 归一化为 HH:MM；日期用正则 ^\d{4}-\d{2}-\d{2}$ 卡格式
+   - 工具结果统一 _trim：列表最多保留前 20 条，避免长上下文
+   - 工具白名单：模型只能调用 build_tools 返回的 6 个工具，写操作只有 create_reservation
+
+3. 提示词（ai_service.py）
+   - 身份 + 只依据资料回答 + 查不到如实说 + 无关问题拒答
+   - 拒答写死：即使会写诗/写代码/翻译/讲故事/算命/闲聊也不做，只回一句标准拒绝
+   - 格式：简短中文句子，不用 Markdown 表格/代码块/标题，列表用"- "
+   - 工具清单 + 日期锚点 _date_anchor()：直接给出“今天/明天/后天”三个具体日期，要求不得自行推算
+   - 数据库真实实验室数据注入：_lab_context(db) 把每间实验室的容量、开放时间、状态拼进提示词，
+     并明确“时间、容量以此为准，优先级高于知识库”，解决知识库旧开放时间与数据库冲突
+   - 写操作流程：
+       1) 先用 query_labs 核实实验室存在，不存在就说没有并列出真实实验室
+       2) 凑齐实验室、日期、开始、结束、人数（设备预约还要设备名），缺哪项问哪项
+       3) 模糊时间必须追问“具体几点到几点”，不许替用户挑
+       4) 多个候选让用户选，不许自己挑
+       5) 信息齐了调用 create_reservation，只生成待确认卡片；
+          不能回答“已预约成功/已提交”，而是提示用户核对后点击“确认提交预约”
+       6) 用户点卡片确认后系统才写库并进入待审核
+       7) 不能取消/审核/改别人的预约，引导去对应页面
+   ⚠ 提示词里写多行字符串：一个 "..." 不能跨行，用相邻字符串隐式拼接或三引号
+
+4. RAG（kb_service.py + bge_embedding.py）
+   - 资料：backend/data/kb/*.md（预约规则 / 开放时间 / 安全规范 / 设备使用），文件名作为来源
+   - 开放时间.md 已改为“以系统实验室列表/工具查询为准”，不再写死与数据库冲突的时段
+   - 向量库：backend/data/chroma（PersistentClient，集合名 lab_kb）
+   - md 内容变化自动重建：按文档内容 sha1 写入 data/chroma/kb_version.txt，
+     与当前 md 不一致就删集合重灌，不再需要手工删 chroma
+   - 模型：ONNX 版 bge-small-zh-v1.5（CLS 池化 + L2 归一化），不用 torch、加载几秒
+   - 检索：k=3，score = 1/(1+dist)，score<0.5 丢弃；search_with_sources 额外返回来源文件名
+   - 换 embedding 模型仍必须先删集合，否则配置冲突
+
+5. 稳定性与安全
+   - 每用户限流：10 次/分钟（进程内 deque 滑窗，单 uvicorn 有效；多实例需换 Redis）
+   - 输入裁剪：历史最多 12 条、单条最多 2000 字
+   - 两层重试：OpenAI SDK max_retries=2 + ai_service 整轮重试 1 次（只读工具重跑无副作用）
+   - 429 单独提示“提问太频繁了，等几秒再问一次”
+   - 工具日志：agent_service 记录工具名、参数 JSON、耗时；operation_log 的 ai_chat 详情记录
+     conversation_id 与 tool_start/tool_end 轨迹，失败记原因
+   - 确认安全：写操作不再靠提示词“口头确认”，改为服务端 pending_action（15 分钟过期），
+     用户点卡片才真正创建预约，重复确认会被拒绝
+
+6. 流式输出（SSE）
+   - 端点：POST /api/ai/chat/stream → StreamingResponse(media_type="text/event-stream")
+   - 前端 fetch + res.body.getReader() + TextDecoder 拆 SSE（EventSource 不能带 Bearer）
+   - 事件序列：
+       conversation  会话 id（新建或沿用）
+       status        "正在思考..."
+       sources       ["开放时间.md", "预约规则.md"]（知识库来源，前端显示“依据”）
+       tool_start    "正在筛选可预约的实验室（2026-12-01 · 14:00-16:00 · 20 人）"
+       tool_end      "筛选可预约的实验室 完成"
+       action        create_reservation 返回的待确认单 JSON（前端渲染确认卡片）
+       token         模型输出的一小段正文（逐字效果）
+       done          {conversation_id, message_id}（同时已保存助手消息）
+       error         出错文案
+   - agent_service.stream_agent 要点：
+       · messages 只转发 metadata["langgraph_node"]=="agent" 的 chunk
+       · updates 里 agent 节点 tool_calls → tool_start（带参数摘要）；tools 节点 → tool_end
+       · 工具结果含 action_id 时额外发 action；chunk.content 统一 _chunk_text 取文本
+   - 前端 AiChat.vue：
+       · 左侧历史会话列表（点击加载，本地/服务端一致）、新对话按钮
+       · 快捷问题 chips（明天下午能约哪些 / 计算机设备 / 我的预约 / 帮我预约）
+       · 工具轨迹带参数摘要，知识库来源 chips，待确认预约卡片（确认/取消）
+       · 回答复制、重新生成、有用/没用反馈；失败保留用户提问
+       · 全局悬浮“问助手”入口在 Layout.vue，任意页面可跳转
+
+7. 已验证的能力（2026-11-23 实测）
+   查询：实验室列表 / 设备清单 / 单实验室占用 / 跨实验室可约（容量+假期+课表+预约） / 我的预约
+   规则：开放时间以数据库为准，知识库来源可标注；安全规范走 RAG
+   下单：多轮补槽 → create_reservation 生成待确认卡片 → 用户确认后才落库；冲突/过期/超开放时间都会被拦
+   体验：SSE 逐字 + 工具轨迹 + 来源 + 确认卡片 + 历史会话 + 复制/重试/反馈
+   拒答：写诗/写代码/翻译/天气等统一拒绝，不误伤正常问题
+   评测：backend/data/ai_eval_cases.json 固定 30 条，覆盖查询、占用、设备、越权、拒答、确认流程
+
+
+========================================
+七、踩过的坑（按主题，别重复踩）
+========================================
+环境
+  - MySQL 服务只能在 WAMP 里手动开，PowerShell Start-Service 会 "Cannot open service"
+  - 后端不能开 --reload；要监听就 --reload-dir app，别让 data/ logs/ 触发重启
+  - 起服务后至少等 15~20 秒再打接口，否则连接被拒
+数据库
+  - SQLAlchemy 2.0：sessionmaker(bind=engine)；老写法 engine= 会报错
+  - password 列 String(255)，bcrypt 哈希 60 字符，短列会截断
+  - Reservation.date/start_time/end_time 是字符串比较，"HH:MM" 必须补零（09:00 不能写 9:0）
+  - 过期状态靠 _auto_finish_expired 懒刷新，不是定时任务
+  - 课表日期也是字符串，入库前统一成 "YYYY-MM-DD"；"2025/9/1" 这类要在 course_service.parse_date_value 归一化，
+    否则字符串比较（start_date <= 当天 <= end_date）会错
+  - create_all 只建新表，不会给已有表加列：Reservation.people_count 是手工
+    ALTER TABLE reservations ADD COLUMN people_count INT DEFAULT 1 加的，换库要记得执行
+  - 课表导入"课室"列先精确匹配实验室名，再 LIKE 包含；示例里的 524/523 在本系统不存在，
+    实测要用真实实验室名（计算机实验室、致用楼517…），否则该行记"实验室不存在"并跳过
+日志 / 错误
+  - 操作日志必须用独立 Session 写（services/operation_log_service 内部自开），否则业务事务回滚会把日志一起带走
+  - Reservation 模型没有 lab_name 字段（那是 schema 里后补的），要取实验室名用 reservation.lab.name
+    直接写 reservation.lab_name 会 AttributeError → 500
+  - 全局异常处理器里要 logger.exception，否则 500 在 app.log 里一片空白，只能靠猜
+AI / 框架
+  - ToolNode 会并发执行多个工具 ⇒ 工具里不能共用外部传进来的 Session，每个工具自己 with SessionLocal()
+  - 不要把 detached 的 current_user 传进工具（上个请求的 Session 已关），用 db.get(User, user_id) 现取
+  - 工具/图都按请求现建，绑定用户身份，不要做全局单例缓存
+  - 模型对"相对日期"会算错，必须把今天/明天/后天直接写进 prompt
+  - 模型天然爱"接话茬"，核实存在性必须放在流程第一步并明令禁止继续追问
+  - 免费档 429 是服务商限制，重试只能缓解，不能根治
+前端
+  - baseURL 写 /api，靠 vite proxy 转发；写完整后端地址会跨域
+  - 气泡是 pre-wrap 纯文本，模型输出必须约束成纯文本列表
+  - SSE 不能用 EventSource（只能 GET、带不了 Authorization）⇒ fetch + ReadableStream 拆帧；
+    注意 fetch 不会像 axios 那样自动加 baseURL，必须自己拼 ${VITE_API_BASE_URL}/ai/chat/stream，
+    漏写 /api 前缀会 404（vite 只代理 /api 和 /uploads）
+    "data:" 行要按 "\n\n" 分帧，末尾不完整的一段留在 buffer，否则中文/JSON 会被截断
+  - TextDecoder 必须 decode(value, {stream:true})，不然一个汉字跨两个 chunk 会变乱码
+  - 后端 StreamingResponse 要带 X-Accel-Buffering: no，否则以后套 Nginx 会被整体缓冲，
+    流式变成一次性返回
+  - 导出响应头只能 latin-1：中文文件名直接写 filename="课表_....csv" 会
+    UnicodeEncodeError → 500；要用 ASCII 兜底名 + filename*=UTF-8''百分号编码（quote）
+  - 节次时间已改成数据库配置（period_times）+ 前端接口读取，不要再回到「两处常量同步改」的写法
+文档
+  - 本文档只写当前实现；被替换的旧写法直接删除，避免读者照旧版做
+
+
+========================================
+八、当前文件结构（真实）
+========================================
+Booking system/
+├── frontend/
+│   ├── src/
+│   │   ├── layout/Layout.vue
+│   │   ├── views/  Login Register Home StudentLabs StudentLabDetail MyReservation
+│   │   │           ReservationAdmin Lab Device User Profile ChangePassword OperationLog Holiday Course Calendar AiChat
+│   │   ├── components/ReserveDialog.vue
+│   │   ├── api/    auth user files lab equipment reservation ai operationLog holiday course calendar
+│   │   ├── utils/  auth user request
+│   │   ├── router/index.js
+│   │   ├── assets/css/global.css
+│   │   ├── App.vue  main.js
+│   ├── index.html  package.json  vite.config.js
+│   └── .env.development（VITE_API_BASE_URL=/api）
+│
+└── backend/
+    ├── .venv/  .env  requirements.txt  seed_data.py
+    ├── app/
+    │   ├── main.py  config.py  database.py
+    │   ├── models/        user lab equipment reservation operation_log holiday course period_time system_setting
+    │   ├── schemas/       auth user lab equipment reservation ai operation_log holiday course
+    │   ├── utils/         jwt password
+    │   ├── dependencies/  auth
+    │   ├── services/      auth_service user_service lab_service equipment
+    │   │                  reservation_service ai_service ai_tools
+    │   │                  agent_service agent_tools kb_service bge_embedding
+    │   │                  operation_log_service holiday_service course_service calendar_service settings_service
+    │   ├── api/           auth user files lab equipment reservation ai operation_log holiday course calendar settings
+    │   └── common/        response exceptions log_config
+    ├── data/              kb/（资料 md） chroma/（向量库，运行时生成）
+    ├── models/            bge-small-zh-v1.5-onnx/（model.onnx + tokenizer.json）
+    ├── uploads/           上传文件（运行时生成）
+    └── logs/              app.log（运行时生成）
+
+
+========================================
+九、做新系统时的复用思路
+========================================
+前端
+  1. Vite + Vue3 + Element Plus 初始化，main.js 全局注册组件与图标、中文语言包
+  2. Layout.vue（顶栏 + 侧边菜单 + router-view），菜单按 role 显隐
+  3. Login / Register 独立路由，其余走 /manager 嵌套路由
+  4. utils/request.js 封装 axios（token 注入、401 跳登录、错误提示），baseURL=/api + vite 代理
+  5. 每个业务模块：api/xxx.js + views/Xxx.vue（列表页 + dialog 表单 + 二次确认删除）
+
+后端
+  1. venv + requirements：fastapi uvicorn sqlalchemy pymysql pydantic-settings bcrypt PyJWT python-multipart
+  2. .env（DATABASE_URL / JWT / LLM），config.py 用 BaseSettings 读取
+  3. database.py：engine + SessionLocal + get_db + Base（id/create_time/update_time）
+  4. models → schemas → services → api 逐层写，接口只在 api 层做参数接收与响应封装
+  5. common：统一 Response、BusinessException、四个异常处理器、log_config
+  6. AI 要接的话：ai_tools（纯业务查询）→ agent_tools（@tool 包装 + 独立 Session）→
+     agent_service（LangGraph 图）→ ai_service（prompt/RAG/重试）；RAG 用 kb_service + 向量模型
+
+
+========================================
+更新记录
+========================================
+2026-11-23  文档改为"当前状态版"：删除已被替换的旧实现（手写 Tool Calling 循环、
+            torch 版向量模型方案、逐步搭建流水账），合并为模块化说明；
+            AI 部分按 LangGraph + 工具集 + 写操作确认流程重写。
+2026-11-23  AI 助手改为 SSE 流式：新增 POST /api/ai/chat/stream（旧 /api/ai/chat 保留对照），
+            agent_service 增加 stream_agent（stream_events v2 → status/tool_start/tool_end/token/done），
+            前端 AiChat 改逐字渲染 + 工具轨迹显示；本文档相应章节整体替换为流式版。
+2026-11-23  首页 Home.vue 由一行欢迎语重做为完整首页：欢迎横幅 + 四格数据概览 +
+            近期待办（学生）/待审核预约（管理员）+ 开放实验室 + 快捷入口，全部读真实接口。
+2026-11-23  新增操作日志：OperationLog 模型 + operation_log_service（独立 Session 写入）+
+            GET /api/operation-log/list（仅管理员，支持动作/执行者/成功/日期区间筛选）+
+            前端 OperationLog 页面与菜单；登录、预约、审核、实验室/设备/用户增删改、
+            文件上传、AI 对话均埋点。顺手给全局异常处理器补了 logger.exception。
+2026-11-23  新增假期设置：Holiday 模型（name/start_date/end_date）+ holiday_service +
+            GET/POST/PUT/DELETE /api/holiday（列表登录可读，增删改仅管理员）+
+            前端 Holiday 页面与菜单；预约校验新增假期区间拦截（含起止日，报假期名），
+            ReserveDialog 打开时拉假期并禁选对应日期；假期增删改也写入操作日志。
+2026-11-23  操作日志页改为"给人看"的版本：顶部今日/近7天统计卡；动作下拉按分类展示并配
+            中文标签（登录、提交预约、审核预约…）；详情列把 detail JSON 翻成一句话
+            （如「预约「计算机实验室」2026-12-05 09:00-10:00，预约号 #17」），失败标红并带原因；
+            点「查看」仍可看格式化原始 JSON。后端新增 GET /api/operation-log/stats。
+2026-11-23  新增课表导入（管理员）：CourseSchedule 模型（lab_id/weekday1-7/period1-6/生效区间/
+            课程/教师/来源）+ course_service（CSV/XLSX 解析、表头关键字匹配、日期/星期/节次归一化、
+            实验室名称精确+模糊解析、同键覆盖、分页、导出、冲突判断）+ 7 个 /api/course 接口；
+            预约校验在假期之后、开放时间之前增加课表拦截，AI 的 query_lab_reservations 同步返回
+            课表占用与三态结论；前端新增 Course 页面（导出/导入弹窗/手动录入弹窗/筛选/删除/清空）、
+            路由 /manager/course、管理员菜单「课表导入」、首页快捷入口第 9 格；操作日志补齐
+            course_* 中文标签与人话描述。已实测：录入、CSV 导入（含错误行跳过）、列表筛选、
+            导出、清空、预约撞课表 400、AI 工具命中课表均可。
+2026-11-23  节次时间改为可配置：新增 PeriodTime 模型（period_times 表，1-6 节 start/end）+
+            GET/PUT /api/course/periods（读时自动补默认值，保存校验齐全/不重叠）+
+            预约拦截、AI 查询、课表列表时间显示全部改为读数据库；前端 Course 页新增
+            「节次时间设置」弹窗，保存后立即刷新。原写死在前端/后端两处的 PERIOD_TIMES
+            只保留为默认兜底值。
+2026-11-23  新增预约月历（Calendar 页，所有用户）：lab/student/list 切换课室 + 自绘月历网格
+            （课多/预约多/空闲/放假配色）+ 点日期按 1-6 大节预约（课表与已有预约的节次禁选，
+            连续选中合并为一个时段）+ 我的已通过预约表；后端新增 calendar_service +
+            GET /api/calendar/month（课表按生效区间逐日展开、预约取 0/1、返回节次时间）。
+            Reservation 新增 people_count（人数），提交时校验 1 ~ Lab.capacity；
+            数据库已手工 ALTER TABLE reservations 增加该列。已实测：建课表 + 带人数预约 +
+            审核通过后月历正确显示课表/预约/人数；前端 build 通过。
+2026-11-23  新增系统开关与账号批量导入导出：SystemSetting 模型（system_settings）+ settings_service +
+            GET /api/settings/public（公开）+ PUT /api/settings/registration（管理员）+
+            注册接口读取开关直接拒绝；Login/Register 页按开关隐藏入口 / 显示"已关闭"；
+            User 页顶部新增自助注册卡（开放/关闭 + 二次确认）与批量导入导出卡：
+            POST /api/user/import（CSV/XLSX，工号/姓名/联系方式/初始密码/角色，重复跳过、默认密码兜底）、
+            GET /api/user/export（不含密码，带 BOM）。操作日志新增 user_import / setting_registration_update。
+            已实测：开关关闭后注册 400、公开接口同步 false，导入 2 成功 1 重复跳过、导出内容正确。
+2026-11-23  预约月历支持设备预约：日历接口的 reservations 增加 equipment_id/equipment_name；
+            Calendar 弹窗新增"预约对象"下拉（整间 / 该实验室可用设备），课表与预约占用按
+            "整间 + 同设备"判断禁用，提交时带 equipment_id；后端冲突规则同步修正为
+            约设备时也检查整间预约（以前只查同设备，会出现整间被占还能约设备）。
+            已实测：设备预约 → 审核通过 → 月历显示设备名与人数，取消正常。
+2026-11-23  预约审核增加预约人电话与门禁密码：Reservation 新增 access_password（String(50)，可空），
+            数据库已 ALTER；列表响应补 user_phone（取 User.phone，即注册/导入时填的联系方式）；
+            审核接口改为 JSON body 并支持 access_password（仅通过时写入，≤50 字）；
+            ReservationAdmin 首列显示"姓名 + 电话"，新增门禁密码列，点通过弹输入框填密码；
+            MyReservation 与 Calendar 的"我的已通过预约"显示门禁密码。操作日志 booking_audit 只记
+            access_password_set 布尔值，不落明文密码。已实测：张三代手机号 13899776688 出现在审核列表，
+            审核通过写入 A1234# 后学生列表可见，取消正常；前端 build 通过。
+            同时补齐注册手机号：注册表单新增必填手机号（11 位校验），后端 RegisterRequest 增加 phone，
+            auth_service 校验后写入 User.phone（email 也一并落库，之前注册只存账号/姓名/角色）；
+            已实测：注册 13900001111 → /user/info 返回该号码 → 测试账号已删除。
+2026-11-23  月历连续大节不再拆单：buildBlocks 由"结束时间正好等于下节开始时间才合并"改为
+            "大节编号连续就合并"，如同时选第 1-2 大节只生成一条 08:00-11:40 预约，
+            课间 09:40-10:00 也一并占用；只有中间隔了未选/被占节次（如只选 1、3）才拆两条。
+            弹窗节次标题加提示"连续大节合并为一条预约，课间休息时段也一并占用"。
+2026-11-23  新增教师角色选择：User 管理新增/编辑弹窗角色下拉加「教师 teacher」；
+            列表、首页、操作日志的角色文案与颜色统一（管理员红/教师橙/学生蓝）；
+            批量导入角色映射改为 老师/教师/teacher→teacher（之前归到 student），导出角色也输出"教师"。
+            teacher 权限与 student 相同（可预约、只看自己的预约），不显示管理员菜单。
+            已实测：管理员新增 test_teacher_01（role=teacher）→ 列表返回 teacher → 已删除；前端 build 通过。
+2026-11-23  月历格子不再写"N 单"：改为显示预约时段，如"预约 10:00-11:40"；
+            多条追加"等 N 条"，有待审显示"x 条待审"，有已通过人数显示总人数。
+            避免把实验室预约说成订单，也能直接看出占的是哪一段。
+            随后按用户意见改为大节口径：格子显示"预约 第1-2大节""第1-2、4大节"，不再显示人数。
+2026-11-23  前端整体视觉优化：global.css 建立品牌色/间距/圆角/阴影变量并统一样式
+            （卡片、按钮、输入框、表格、弹窗、分页、滚动条、搜索条）；
+            Layout 改 64px 靛蓝渐变顶栏 + 首字头像用户胶囊 + 圆角胶囊菜单选中态 + 浅蓝内容背景；
+            首页 hero 与统计卡改渐变/圆角/阴影，实验室卡片 hover 抬升与封面缩放；
+            登录/注册改靛蓝渐变背景、18px 圆角与品牌区光晕；月历容器与表头同步新配色。
+            前端 build 通过，登录页截图确认样式正常。
+2026-11-23  AI 助手整体增强：
+            1) 新增跨实验室可约工具 find_available_labs（容量/开放时间/假期/课表/已有预约过滤）；
+            2) create_reservation 增加 people_count，改为只生成待确认单（ai_pending_actions，15 分钟过期），
+               前端确认卡片点“确认提交预约”后才真正写库；
+            3) 新增 ai_conversations / ai_messages / ai_pending_actions / ai_feedback 四张表；
+               /api/ai/chat 与 /chat/stream 支持 conversation_id，新增历史会话、反馈、确认/取消接口；
+            4) 系统提示词注入数据库真实实验室开放时间，知识库改为只放稳定规则，来源名随 SSE 下发；
+            5) kb_service 按 md 内容 sha1 自动重建集合，改知识库不再需要手工删 chroma；
+            6) 每用户 10 次/分钟限流、历史 12 条/单条 2000 字、工具结果列表最多 20 条；
+               工具轨迹带参数摘要，operation_log 记录 tool_start/tool_end 与会话 id；
+            7) 前端 AiChat 重做：左侧历史会话、快捷问题、来源 chips、预约确认卡片、
+               复制/重新生成/有用没用反馈；Layout 右下角新增“问助手”悬浮入口；
+            8) 新增 backend/data/ai_eval_cases.json 固定 30 条评测集。
+            已实测：跨实验室查询 20 人返回 9 间可约；预约请求生成 action 卡片，确认后写入待审核预约；
+            会话复用、消息保存、反馈、知识库来源、逐字 SSE 均正常；前端 build 通过。
+2026-11-23  GitHub 开源整理与安全加固：
+            - 新增根 README.md（功能/架构/快速开始/简历亮点/roadmap）、MIT LICENSE、
+              SECURITY.md、CONTRIBUTING.md、docs/ARCHITECTURE.md、docs/images/login.png；
+            - 新增 .gitignore，排除 backend/.env、日志、uploads、Chroma、node_modules、dist、.venv；
+            - 新增 backend/.env.example，仅保留占位值；config.py 去掉真实数据库密码与 JWT 默认密钥；
+            - 新增 backend/create_admin.py，管理员改为脚本创建，不再依赖注册接口；
+            - 注册接口加固：自助注册只接受 student/teacher，其他角色一律按 student 落库，防止提权；
+            - 新增 .github/workflows/ci.yml：后端 compileall + 前端 npm ci/build；
+            - 项目搭建记录中的真实数据库密码替换为占位符。
+            已实测：backend health 正常，管理员登录不受影响；CI 配置待推送到 GitHub 后验证。
+
+
+
+
